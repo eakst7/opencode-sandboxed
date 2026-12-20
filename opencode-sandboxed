@@ -1,128 +1,194 @@
-#!/usr/bin/env bash
-# Run OpenCode with its server inside a nono sandbox and the TUI outside it.
-#
-# The server listens on localhost only, gets a random password, and is granted
-# read/write access to the current directory via the "my-opencode" profile.
+#!/usr/bin/env python3
+"""Run OpenCode with its server inside a nono sandbox and the TUI outside it.
 
-set -Eeuo pipefail
+The server listens on localhost only, gets a random password, and is granted
+read/write access to the current directory via the "my-opencode" profile.
+"""
 
-for cmd in nono opencode python3; do
-  if ! command -v "$cmd" >/dev/null 2>&1; then
-    printf 'opencode-sandboxed: required command not found: %s\n' "$cmd" >&2
-    exit 1
-  fi
-done
+from __future__ import annotations
 
-# Pick a currently free TCP port on localhost.
-PORT="$(python3 - <<'PY'
-import socket
-
-with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-    sock.bind(("127.0.0.1", 0))
-    print(sock.getsockname()[1])
-PY
-)"
-
-# 256 bits of randomness, hex encoded so it is safe in env vars and headers.
-PASSWORD="$(python3 - <<'PY'
-import secrets
-
-print(secrets.token_hex(32))
-PY
-)"
-
-SERVER_URL="http://127.0.0.1:${PORT}"
-LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/opencode-sandboxed-server.XXXXXX.log")"
-SERVER_PID=""
-
-cleanup() {
-  local status=$?
-  trap - EXIT INT TERM HUP
-
-  if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
-    kill -TERM "$SERVER_PID" 2>/dev/null || true
-    for _ in $(seq 1 50); do
-      kill -0 "$SERVER_PID" 2>/dev/null || break
-      sleep 0.1
-    done
-    if kill -0 "$SERVER_PID" 2>/dev/null; then
-      kill -KILL "$SERVER_PID" 2>/dev/null || true
-    fi
-    wait "$SERVER_PID" 2>/dev/null || true
-  fi
-
-  rm -f "$LOG_FILE"
-  exit "$status"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
-
-show_server_log() {
-  if [[ -s "$LOG_FILE" ]]; then
-    printf 'opencode-sandboxed: last server log lines:\n' >&2
-    tail -n 80 "$LOG_FILE" | sed "s/${PASSWORD}/<redacted>/g" >&2
-  fi
-}
-
-# Start the sandboxed OpenCode server in the background.
-OPENCODE_PASSWORD="$PASSWORD" nono run \
-  --profile my-opencode \
-  --allow-cwd \
-  --listen-port "$PORT" \
-  -- opencode serve --hostname 127.0.0.1 --port "$PORT" \
-  </dev/null >"$LOG_FILE" 2>&1 &
-SERVER_PID=$!
-
-# Wait until the server is accepting authenticated requests, or exits.
-READY_STATUS=0
-python3 - "$SERVER_URL" "$PASSWORD" "$SERVER_PID" <<'PY' || READY_STATUS=$?
 import base64
 import http.client
 import os
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import urlparse
 
-url, password, pid = sys.argv[1], sys.argv[2], int(sys.argv[3])
-parsed = urlparse(url)
-auth = base64.b64encode(f"opencode:{password}".encode()).decode()
-deadline = time.monotonic() + 30
+PROFILE = "my-opencode"
+STARTUP_TIMEOUT_SECONDS = 30.0
 
-while time.monotonic() < deadline:
+
+def find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def wait_for_server(
+    proc: subprocess.Popen[bytes], url: str, password: str
+) -> int:
+    """Return 0 once ready, 1 on timeout, or 2 if the server process exits."""
+    parsed = urlparse(url)
+    auth = base64.b64encode(f"opencode:{password}".encode()).decode()
+    deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
+
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return 2
+
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=1)
+        try:
+            conn.request("GET", "/api/info", headers={"Authorization": f"Basic {auth}"})
+            response = conn.getresponse()
+            response.read()
+            if response.status == 200:
+                return 0
+        except (OSError, http.client.HTTPException):
+            pass
+        finally:
+            conn.close()
+
+        time.sleep(0.2)
+
+    return 1
+
+
+def show_server_log(log_path: str, password: str) -> None:
     try:
-        os.kill(pid, 0)
+        with open(log_path, encoding="utf-8", errors="replace") as log_file:
+            lines = log_file.readlines()
     except OSError:
-        sys.exit(2)
+        return
 
-    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=1)
+    if not lines:
+        return
+
+    print("opencode-sandboxed: last server log lines:", file=sys.stderr)
+    tail = "".join(lines[-80:]).replace(password, "<redacted>")
+    sys.stderr.write(tail)
+    if not tail.endswith("\n"):
+        sys.stderr.write("\n")
+
+
+def stop_process(
+    proc: subprocess.Popen[bytes] | None, timeout: float = 5.0
+) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+
     try:
-        conn.request("GET", "/api/info", headers={"Authorization": f"Basic {auth}"})
-        response = conn.getresponse()
-        response.read()
-        if response.status == 200:
-            sys.exit(0)
-    except Exception:
-        pass
+        proc.terminate()
+    except ProcessLookupError:
+        return
+
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            return
+        proc.wait()
+
+
+def handle_signal(signum: int, _frame: object) -> None:
+    raise SystemExit(128 + signum)
+
+
+def main() -> int:
+    for cmd in ("nono", "opencode"):
+        if shutil.which(cmd) is None:
+            print(
+                f"opencode-sandboxed: required command not found: {cmd}",
+                file=sys.stderr,
+            )
+            return 1
+
+    port = find_free_port()
+    password = secrets.token_hex(32)
+    server_url = f"http://127.0.0.1:{port}"
+    env = os.environ.copy()
+    env["OPENCODE_PASSWORD"] = password
+
+    log_path: str | None = None
+    server_proc: subprocess.Popen[bytes] | None = None
+    tui_proc: subprocess.Popen[bytes] | None = None
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, handle_signal)
+
+    try:
+        fd, log_path = tempfile.mkstemp(
+            prefix="opencode-sandboxed-server.", suffix=".log"
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as log_file:
+            server_proc = subprocess.Popen(
+                [
+                    "nono",
+                    "run",
+                    "--profile",
+                    PROFILE,
+                    "--allow-cwd",
+                    "--listen-port",
+                    str(port),
+                    "--",
+                    "opencode",
+                    "serve",
+                    "--hostname",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                env=env,
+                start_new_session=True,
+            )
+
+        ready_status = wait_for_server(server_proc, server_url, password)
+        if ready_status != 0:
+            if ready_status == 2:
+                print(
+                    "opencode-sandboxed: sandboxed server exited before becoming ready",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"opencode-sandboxed: timed out waiting for sandboxed server at {server_url}",
+                    file=sys.stderr,
+                )
+            show_server_log(log_path, password)
+            return 1
+
+        print(
+            f"opencode-sandboxed: server ready at {server_url} (pid {server_proc.pid})",
+            file=sys.stderr,
+        )
+
+        tui_proc = subprocess.Popen(
+            ["opencode", "--server", server_url, *sys.argv[1:]],
+            env=env,
+        )
+        return tui_proc.wait()
     finally:
-        conn.close()
-    time.sleep(0.2)
+        stop_process(tui_proc)
+        stop_process(server_proc)
+        if log_path is not None:
+            try:
+                os.unlink(log_path)
+            except FileNotFoundError:
+                pass
 
-sys.exit(1)
-PY
 
-if [[ "$READY_STATUS" -ne 0 ]]; then
-  if [[ "$READY_STATUS" -eq 2 ]]; then
-    printf 'opencode-sandboxed: sandboxed server exited before becoming ready\n' >&2
-  else
-    printf 'opencode-sandboxed: timed out waiting for sandboxed server at %s\n' "$SERVER_URL" >&2
-  fi
-  show_server_log
-  exit 1
-fi
-
-printf 'opencode-sandboxed: server ready at %s (pid %s)\n' "$SERVER_URL" "$SERVER_PID" >&2
-
-# Connect the TUI to the sandboxed server using the same password.
-OPENCODE_PASSWORD="$PASSWORD" opencode --server "$SERVER_URL" "$@"
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
