@@ -23,6 +23,132 @@ from urllib.parse import urlparse
 PROFILE = "my-opencode"
 STARTUP_TIMEOUT_SECONDS = 30.0
 
+# Long options accepted by ``nono run`` and how many values each consumes.
+# Mirrors ``nono run --help``; short options are not intercepted.
+NONO_RUN_FLAG_ARITY: Mapping[str, int] = {
+    "allow": 1,
+    "read": 1,
+    "write": 1,
+    "allow-file": 1,
+    "read-file": 1,
+    "write-file": 1,
+    "allow-unix-socket": 1,
+    "allow-unix-socket-bind": 1,
+    "allow-unix-socket-dir": 1,
+    "allow-unix-socket-dir-bind": 1,
+    "allow-unix-socket-subtree": 1,
+    "allow-unix-socket-subtree-bind": 1,
+    "bypass-protection": 1,
+    "suppress-save-prompt": 1,
+    "allow-cwd": 0,
+    "workdir": 1,
+    "block-net": 0,
+    "network-profile": 1,
+    "allow-domain": 1,
+    "deny-domain": 1,
+    "listen-port": 1,
+    "open-port": 1,
+    "allow-connect-port": 1,
+    "upstream-proxy": 1,
+    "upstream-bypass": 1,
+    "proxy-port": 1,
+    "proxy-ca-validity": 1,
+    "credential": 1,
+    "allow-endpoint": 1,
+    "env-credential": 1,
+    "env-credential-map": 2,
+    "allow-command": 1,
+    "block-command": 1,
+    "silent": 0,
+    "theme": 1,
+    "log-file": 1,
+    "profile": 1,
+    "allow-launch-services": 0,
+    "allow-gpu": 0,
+    "strict-broker-path": 0,
+    "sandbox-policy": 1,
+    "isolate": 1,
+    "allow-http2": 0,
+    "extends": 1,
+    "config": 1,
+    "verbose": 0,
+    "dry-run": 0,
+    "detached": 0,
+    "host": 1,
+    "host-session": 1,
+    "no-approval-view": 0,
+    "detach-timeout": 1,
+    "skip-dir": 1,
+    "no-diagnostics": 0,
+    "diagnostics-json": 0,
+    "startup-timeout": 1,
+    "network-denial-audit-rate": 1,
+    "network-denial-audit-burst": 1,
+    "no-audit": 0,
+    "no-audit-integrity": 0,
+    "audit-integrity": 0,
+    "audit-sign-key": 1,
+    "trust-override": 0,
+    "name": 1,
+    "capability-elevation": 0,
+    "help": 0,
+    "memory": 1,
+    "max-processes": 1,
+    "rollback": 0,
+    "no-rollback-prompt": 0,
+    "no-rollback": 0,
+    "rollback-exclude": 1,
+    "rollback-include": 1,
+    "rollback-all": 0,
+    "rollback-dest": 1,
+    "record": 0,
+    "record-required": 0,
+    "record-file": 1,
+    "deliver-to": 1,
+}
+
+
+def split_launcher_args(
+    argv: Sequence[str],
+) -> tuple[list[str], list[str]]:
+    """Split launcher arguments into nono flags and opencode arguments.
+
+    Long options understood by ``nono run`` (and their values) are returned
+    first so they can be passed to the sandbox. Everything else is returned
+    second for the launched OpenCode client. Arguments after ``--`` always go
+    to OpenCode.
+    """
+    nono_args: list[str] = []
+    opencode_args: list[str] = []
+    index = 0
+
+    while index < len(argv):
+        arg = argv[index]
+        index += 1
+
+        if arg == "--":
+            opencode_args.append(arg)
+            opencode_args.extend(argv[index:])
+            break
+
+        if arg.startswith("--") and len(arg) > 2:
+            raw_name, separator, _value = arg[2:].partition("=")
+            if raw_name in NONO_RUN_FLAG_ARITY:
+                arity = NONO_RUN_FLAG_ARITY[raw_name]
+                nono_args.append(arg)
+                if separator:
+                    arity = max(arity - 1, 0)
+                for _ in range(arity):
+                    if index >= len(argv):
+                        break
+                    nono_args.append(argv[index])
+                    index += 1
+                continue
+
+        opencode_args.append(arg)
+
+    return nono_args, opencode_args
+
 
 def find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -128,6 +254,7 @@ class SandboxedRun:
     prog: str
     argv: Sequence[str]
     build_client_command: Callable[[str], list[str]]
+    nono_args: Sequence[str] = ()
     build_client_env: Callable[[dict[str, str]], dict[str, str]] | None = None
     set_server_password: bool = False
     extra_server_env: Mapping[str, str] = field(default_factory=dict)
@@ -170,6 +297,9 @@ def run_sandboxed(spec: SandboxedRun) -> int:
             prefix=f"{spec.prog}-server.", suffix=".log"
         )
         log_path = Path(raw_log_path)
+        nono_args = list(spec.nono_args)
+        if not nono_args:
+            nono_args, _ = split_launcher_args(spec.argv)
         with os.fdopen(fd, "w", encoding="utf-8") as log_file:
             server_proc = subprocess.Popen(
                 [
@@ -180,6 +310,7 @@ def run_sandboxed(spec: SandboxedRun) -> int:
                     "--allow-cwd",
                     "--listen-port",
                     str(port),
+                    *nono_args,
                     "--",
                     "opencode",
                     "serve",

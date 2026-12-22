@@ -32,9 +32,13 @@ uv run opencode-desktop-sandboxed
 ## Usage
 
 ```bash
-opencode-sandboxed [opencode TUI arguments...]
-opencode-desktop-sandboxed [opencode Desktop arguments...]
+opencode-sandboxed [nono run options...] [opencode TUI arguments...]
+opencode-desktop-sandboxed [nono run options...] [opencode Desktop arguments...]
 ```
+
+Long options recognized by `nono run` (for example `--allow DIR` or
+`--read-file FILE`) are forwarded to the sandbox so additional paths can be
+exposed to the server. All other arguments are passed to OpenCode.
 
 The desktop wrapper isolates each working directory's app data under
 `$XDG_DATA_HOME/opencode-desktop-sandboxed/<hash>` (via `RUNE_DIRS_ROOT`) so

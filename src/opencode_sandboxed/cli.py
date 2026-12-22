@@ -8,7 +8,11 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from opencode_sandboxed.desktop import desktop_instance_env, find_desktop_appimage
-from opencode_sandboxed.runner import SandboxedRun, run_sandboxed
+from opencode_sandboxed.runner import (
+    SandboxedRun,
+    run_sandboxed,
+    split_launcher_args,
+)
 
 TUI_PROG = "opencode-sandboxed"
 DESKTOP_PROG = "opencode-desktop-sandboxed"
@@ -28,16 +32,18 @@ def _run_safely(action: Callable[[], int]) -> int:
 def main_tui(argv: Sequence[str] | None = None) -> int:
     """Run the OpenCode TUI against a sandboxed server."""
     args = _argv(argv)
+    nono_args, opencode_args = split_launcher_args(args)
     return _run_safely(
         lambda: run_sandboxed(
             SandboxedRun(
                 prog=TUI_PROG,
-                argv=args,
+                argv=opencode_args,
+                nono_args=nono_args,
                 build_client_command=lambda url: [
                     "opencode",
                     "--server",
                     url,
-                    *args,
+                    *opencode_args,
                 ],
             )
         )
@@ -47,6 +53,7 @@ def main_tui(argv: Sequence[str] | None = None) -> int:
 def main_desktop(argv: Sequence[str] | None = None) -> int:
     """Run OpenCode Desktop against a sandboxed server."""
     args = _argv(argv)
+    nono_args, opencode_args = split_launcher_args(args)
 
     def run() -> int:
         appimage = find_desktop_appimage()
@@ -68,12 +75,13 @@ def main_desktop(argv: Sequence[str] | None = None) -> int:
         return run_sandboxed(
             SandboxedRun(
                 prog=DESKTOP_PROG,
-                argv=args,
+                argv=opencode_args,
+                nono_args=nono_args,
                 build_client_command=lambda url: [
                     str(appimage),
                     "--server",
                     url,
-                    *args,
+                    *opencode_args,
                 ],
                 build_client_env=desktop_instance_env,
                 set_server_password=True,

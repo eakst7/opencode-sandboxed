@@ -20,6 +20,7 @@ from opencode_sandboxed.runner import (
     handle_signal,
     run_sandboxed,
     show_server_log,
+    split_launcher_args,
     stop_process,
     wait_for_server,
 )
@@ -72,6 +73,45 @@ def sleeping_proc() -> Iterator[subprocess.Popen[bytes]]:
         yield proc
     finally:
         stop_process(proc)
+
+
+def test_split_launcher_args_routes_nono_flags_and_values() -> None:
+    nono_args, opencode_args = split_launcher_args(
+        [
+            "--model",
+            "fast",
+            "--allow",
+            "/data/shared",
+            "--read=/data/readonly",
+            "--allow-cwd",
+            "--continue",
+            "-a",
+            "short",
+        ]
+    )
+    assert nono_args == [
+        "--allow",
+        "/data/shared",
+        "--read=/data/readonly",
+        "--allow-cwd",
+    ]
+    assert opencode_args == ["--model", "fast", "--continue", "-a", "short"]
+
+
+def test_split_launcher_args_supports_multi_value_nono_flags() -> None:
+    nono_args, opencode_args = split_launcher_args(
+        ["--env-credential-map", "github", "GH_TOKEN", "--model", "fast"]
+    )
+    assert nono_args == ["--env-credential-map", "github", "GH_TOKEN"]
+    assert opencode_args == ["--model", "fast"]
+
+
+def test_split_launcher_args_stops_at_double_dash() -> None:
+    nono_args, opencode_args = split_launcher_args(
+        ["--allow", "/data", "--", "--allow", "/not-for-sandbox"]
+    )
+    assert nono_args == ["--allow", "/data"]
+    assert opencode_args == ["--", "--allow", "/not-for-sandbox"]
 
 
 def test_find_free_port_returns_a_bindable_port() -> None:
@@ -232,6 +272,7 @@ def test_run_sandboxed_launches_server_then_client(
         SandboxedRun(
             prog="demo",
             argv=["--flag"],
+            nono_args=["--allow", "/tmp/shared"],
             build_client_command=lambda url: ["client", "--server", url, "--flag"],
             set_server_password=True,
         )
@@ -248,6 +289,8 @@ def test_run_sandboxed_launches_server_then_client(
         "--allow-cwd",
         "--listen-port",
         "12345",
+        "--allow",
+        "/tmp/shared",
         "--",
         "opencode",
         "serve",
