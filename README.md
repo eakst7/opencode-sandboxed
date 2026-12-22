@@ -56,3 +56,11 @@ uv run ruff format --check .
 uv run mypy src
 uv run pytest
 ```
+
+The long options forwarded to `nono run` are bundled in
+`nono_run_flags.json`. After upgrading `nono`, refresh that resource from the
+installed binary with:
+
+```bash
+uv run opencode-sandboxed-update-nono-flags
+```

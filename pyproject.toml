@@ -13,6 +13,7 @@ dependencies = []
 [project.scripts]
 opencode-sandboxed = "opencode_sandboxed.cli:main_tui"
 opencode-desktop-sandboxed = "opencode_sandboxed.cli:main_desktop"
+opencode-sandboxed-update-nono-flags = "opencode_sandboxed.nono_flags:main"
 
 [dependency-groups]
 dev = [
